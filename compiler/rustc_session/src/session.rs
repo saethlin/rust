@@ -1198,6 +1198,10 @@ impl Session {
     /// Returns the number of codegen units that should be used for this
     /// compilation
     pub fn codegen_units(&self) -> CodegenUnits {
+        // The point of the top-down experiment is that the whole program ends up in one module.
+        if self.opts.unstable_opts.collect_top_down {
+            return CodegenUnits::User(1);
+        }
         if let Some(n) = self.opts.cli_forced_codegen_units {
             return CodegenUnits::User(n);
         }
@@ -1561,6 +1565,14 @@ pub fn generate_proc_macro_decls_symbol(stable_crate_id: StableCrateId) -> Strin
 // JUSTIFICATION: needs to access args to validate them
 #[allow(rustc::bad_opt_access)]
 fn validate_commandline_args_with_session_available(sess: &Session) {
+    // LTO would pull upstream bitcode back in, while top-down mode removes upstream Rust
+    // object code from the link entirely; the two cannot be combined.
+    if sess.opts.unstable_opts.collect_top_down
+        && !matches!(sess.lto(), crate::config::Lto::No | crate::config::Lto::ThinLocal)
+    {
+        sess.dcx().err("`-Zcollect-top-down` is incompatible with `-Clto`");
+    }
+
     // Since we don't know if code in an rlib will be linked to statically or
     // dynamically downstream, rustc generates `__imp_` symbols that help linkers
     // on Windows deal with this lack of knowledge (#27438). Unfortunately,

@@ -215,8 +215,10 @@ use rustc_data_structures::sync::{Lock, par_for_each_in};
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{DefId, DefIdMap, LocalDefId};
+use rustc_hir::def_id::{CrateNum, DefId, DefIdMap, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::middle::dependency_format::Linkage;
+use rustc_middle::middle::exported_symbols::SymbolExportLevel;
 use rustc_middle::mir::interpret::{AllocId, ErrorHandled, GlobalAlloc, Scalar};
 use rustc_middle::mir::visit::Visitor as MirVisitor;
 use rustc_middle::mir::{self, Body, Location, MentionedItem, traversal};
@@ -231,7 +233,7 @@ use rustc_middle::ty::{
 use rustc_middle::util::Providers;
 use rustc_session::config::{DebugInfo, EntryFnType, Offload};
 use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug, dummy_spanned, respan, span_bug};
-use rustc_structures::Limit;
+use rustc_structures::{CrateType, Limit};
 use tracing::{debug, instrument, trace};
 
 use crate::diagnostics::{
@@ -239,10 +241,14 @@ use crate::diagnostics::{
     NoOptimizedMir, RecursionLimit,
 };
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum MonoItemCollectionStrategy {
     Eager,
     Lazy,
+    /// Experimental `-Zcollect-top-down` mode: like `Lazy` for the local crate, but upstream
+    /// crates are treated as if they were part of this crate, so that the whole program is
+    /// codegened here and no upstream Rust object code needs to be linked.
+    TopDown,
 }
 
 /// The state that is shared across the concurrent threads that are doing collection.
@@ -1105,6 +1111,22 @@ fn should_codegen_locally<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
         return true;
     }
 
+    // In top-down mode nothing upstream is linked except the crates that the linker must provide
+    // anyway (see `top_down_links_crate`), so everything else has to be codegened here.
+    if tcx.sess.opts.unstable_opts.collect_top_down && !top_down_links_crate(tcx, def_id.krate) {
+        if !tcx.is_static(def_id)
+            && !tcx.is_mir_available(def_id)
+            && !matches!(tcx.def_kind(def_id), DefKind::Ctor(..))
+        {
+            tcx.dcx().emit_fatal(NoOptimizedMir {
+                span: tcx.def_span(def_id),
+                crate_name: tcx.crate_name(def_id.krate),
+                instance: instance.to_string(),
+            });
+        }
+        return true;
+    }
+
     if tcx.is_reachable_non_generic(def_id) || instance.upstream_monomorphization(tcx).is_some() {
         // We can link to the item in question, no instance needed in this crate.
         return false;
@@ -1126,6 +1148,14 @@ fn should_codegen_locally<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> 
     }
 
     true
+}
+
+/// Crates whose object code is still linked normally in top-down mode. LLVM emits calls to
+/// `compiler_builtins` (and the profiler runtime) on its own, and `#![no_builtins]` code must not
+/// be merged into a module where LLVM may recognize and replace builtin patterns, so we keep
+/// linking those crates instead of pulling their items into our single CGU.
+pub(crate) fn top_down_links_crate(tcx: TyCtxt<'_>, cnum: CrateNum) -> bool {
+    tcx.is_compiler_builtins(cnum) || tcx.is_profiler_runtime(cnum) || tcx.is_no_builtins(cnum)
 }
 
 /// For a given pair of source and target type that occur in an unsizing coercion,
@@ -1546,6 +1576,10 @@ fn collect_roots(tcx: TyCtxt<'_>, mode: MonoItemCollectionStrategy) -> Vec<MonoI
         collector.push_extra_entry_roots();
     }
 
+    if mode == MonoItemCollectionStrategy::TopDown {
+        collect_top_down_upstream_roots(tcx, &mut roots);
+    }
+
     let is_host_metadata = tcx
         .sess
         .opts
@@ -1599,6 +1633,52 @@ fn collect_roots(tcx: TyCtxt<'_>, mode: MonoItemCollectionStrategy) -> Vec<MonoI
             mono_item.is_instantiable(tcx).then_some(mono_item)
         })
         .collect()
+}
+
+/// Upstream items can be referenced by symbol name instead of through MIR: weak lang items such as
+/// the panic handler, allocator functions used by the allocator shim, the panic runtime entry
+/// points declared in `extern` blocks, `#[no_mangle]` and `#[used]` items. Nothing walking the call
+/// graph from `main` will find these, so in top-down mode they are roots, just like they would be
+/// roots when their own crate is codegened.
+fn collect_top_down_upstream_roots<'tcx>(tcx: TyCtxt<'tcx>, roots: &mut MonoItems<'tcx>) {
+    let formats = tcx.dependency_formats(());
+    let Some(linkage) = formats.get(&CrateType::Executable) else {
+        bug!("`-Zcollect-top-down` without an executable crate type");
+    };
+
+    for &cnum in tcx.crates(()) {
+        if linkage[cnum] != Linkage::Static || top_down_links_crate(tcx, cnum) {
+            continue;
+        }
+
+        let items = tcx.with_stable_hashing_context(|mut hcx| {
+            tcx.reachable_non_generics(cnum).to_sorted(&mut hcx, true)
+        });
+
+        for (&def_id, info) in items {
+            let referenced_by_name =
+                info.level == SymbolExportLevel::C || info.rustc_std_internal_symbol || info.used;
+            if !referenced_by_name || tcx.is_foreign_item(def_id) {
+                continue;
+            }
+            let item = if tcx.is_static(def_id) {
+                MonoItem::Static(def_id)
+            } else {
+                MonoItem::Fn(Instance::mono(tcx, def_id))
+            };
+            roots.push(dummy_spanned(item));
+        }
+    }
+
+    // The personality function is only referenced by codegen, never by MIR.
+    if let Some(def_id) = tcx.lang_items().eh_personality()
+        && !def_id.is_local()
+    {
+        let instance = Instance::mono(tcx, def_id);
+        if tcx.should_codegen_locally(instance) {
+            roots.push(dummy_spanned(MonoItem::Fn(instance)));
+        }
+    }
 }
 
 struct RootCollector<'a, 'tcx> {
@@ -1769,7 +1849,7 @@ impl<'v> RootCollector<'_, 'v> {
                     // up in `is_reachable_non_generic`.
                     && !self.tcx.is_intrinsic_that_must_be_overridden(def_id)
                 }
-                MonoItemCollectionStrategy::Lazy => {
+                MonoItemCollectionStrategy::Lazy | MonoItemCollectionStrategy::TopDown => {
                     self.entry_fn.and_then(|(id, _)| id.as_local()) == Some(def_id)
                         || self.tcx.is_reachable_non_generic(def_id)
                         || {

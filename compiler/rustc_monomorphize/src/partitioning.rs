@@ -119,6 +119,7 @@ use rustc_middle::util::Providers;
 use rustc_session::CodegenUnits;
 use rustc_session::config::{DumpMonoStatsFormat, SwitchWithOptPath};
 use rustc_span::{Symbol, bug};
+use rustc_structures::CrateType;
 use rustc_target::spec::SymbolVisibility;
 use tracing::debug;
 
@@ -867,6 +868,22 @@ fn mono_item_visibility<'tcx>(
 
     // Upstream `DefId` instances get different handling than local ones.
     let Some(def_id) = def_id.as_local() else {
+        // In top-down mode we are the only definition of upstream items. Those that are referenced
+        // by symbol name from outside our CGU (the allocator shim, `compiler_builtins`, the linker)
+        // must keep their symbols, just like they would in their own crate.
+        if tcx.sess.opts.unstable_opts.collect_top_down && !is_generic {
+            let attrs = tcx.codegen_fn_attrs(def_id);
+            if attrs.contains_extern_indicator()
+                || attrs.flags.intersects(
+                    CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
+                        | CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM
+                        | CodegenFnAttrFlags::USED_COMPILER
+                        | CodegenFnAttrFlags::USED_LINKER,
+                )
+            {
+                *can_be_internalized = false;
+            }
+        }
         return if is_generic
             && (always_export_generics
                 || (can_export_generics
@@ -1158,7 +1175,12 @@ where
 }
 
 fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
-    let collection_strategy = if tcx.sess.link_dead_code() {
+    let collection_strategy = if tcx.sess.opts.unstable_opts.collect_top_down {
+        if tcx.crate_types() != [CrateType::Executable] {
+            tcx.dcx().fatal("`-Zcollect-top-down` can only be used when building a binary crate");
+        }
+        MonoItemCollectionStrategy::TopDown
+    } else if tcx.sess.link_dead_code() {
         MonoItemCollectionStrategy::Eager
     } else {
         MonoItemCollectionStrategy::Lazy

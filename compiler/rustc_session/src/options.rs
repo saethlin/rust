@@ -2555,6 +2555,9 @@ options! {
         "emit retag function calls in generated code"),
     codegen_source_order: bool = (false, parse_bool, [UNTRACKED],
         "emit mono items in the order of spans in source files (default: no)"),
+    collect_top_down: bool = (false, parse_bool, [TRACKED],
+        "experimental: codegen every item reachable from the entry point, including items from \
+        upstream crates, into a single CGU and link no upstream Rust object code (default: no)"),
     contract_checks: Option<bool> = (None, parse_opt_bool, [TRACKED],
         "emit runtime checks for contract pre- and post-conditions (default: no)"),
     coverage_options: CoverageOptions = (CoverageOptions::default(), parse_coverage_options, [TRACKED],

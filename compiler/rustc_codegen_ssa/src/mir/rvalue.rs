@@ -761,7 +761,11 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             mir::Rvalue::ThreadLocalRef(def_id) => {
                 assert!(bx.cx().tcx().is_static(def_id));
                 let layout = bx.layout_of(bx.cx().tcx().static_ptr_ty(def_id, bx.typing_env()));
-                let static_ = if !def_id.is_local() && bx.cx().tcx().needs_thread_local_shim(def_id)
+                // Under `-Zcollect-top-down` upstream thread locals are codegened here, along with
+                // their shim; going through the shim would then make the shim call itself.
+                let static_ = if !def_id.is_local()
+                    && bx.cx().tcx().needs_thread_local_shim(def_id)
+                    && !bx.cx().tcx().is_codegened_item(def_id)
                 {
                     let instance = ty::Instance {
                         def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def_id)),

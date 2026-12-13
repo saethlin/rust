@@ -3799,7 +3799,15 @@ fn add_static_crate(
     let mut link_upstream =
         |path: &Path| cmd.link_staticlib_by_path(&rehome_lib_path(sess, path), false);
 
-    if !are_upstream_rust_objects_already_included(sess) || ignored_for_lto(sess, crate_info, cnum)
+    // In top-down mode the local crate already contains all the code we need from this crate, so
+    // only its non-Rust contents (bundled native libraries) are still linked.
+    let top_down_strip = sess.opts.unstable_opts.collect_top_down
+        && !ignored_for_lto(sess, crate_info, cnum)
+        && crate_info.profiler_runtime != Some(cnum);
+
+    if !top_down_strip
+        && (!are_upstream_rust_objects_already_included(sess)
+            || ignored_for_lto(sess, crate_info, cnum))
     {
         link_upstream(cratepath);
         return;
@@ -3812,7 +3820,7 @@ fn add_static_crate(
 
     sess.prof.generic_activity_with_arg("link_altering_rlib", name).run(|| {
         let upstream_rust_objects_already_included =
-            are_upstream_rust_objects_already_included(sess);
+            are_upstream_rust_objects_already_included(sess) || top_down_strip;
         let is_builtins = sess.target.no_builtins || !crate_info.is_no_builtins.contains(&cnum);
 
         let mut archive = archive_builder_builder.new_archive_builder(sess);

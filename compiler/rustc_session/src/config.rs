@@ -1334,6 +1334,11 @@ impl Options {
 
     #[inline]
     pub fn share_generics(&self) -> bool {
+        // Every generic instance is codegened locally in top-down mode, so there is nothing
+        // upstream to share with.
+        if self.unstable_opts.collect_top_down {
+            return false;
+        }
         match self.unstable_opts.share_generics {
             Some(setting) => setting,
             // Sharing instantiations means fewer copies, at the cost of leaving them opaque to
